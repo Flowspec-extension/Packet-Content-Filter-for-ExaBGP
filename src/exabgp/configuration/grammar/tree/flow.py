@@ -79,6 +79,9 @@ class FlowValue:
 
 
 MATCH: dict[str, FlowValue] = {
+    'packet-content': FlowValue(
+        types.PACKET_CONTENT, Target.RULE, doc='experimental IPv4 FlowSpec packet content matching'
+    ),
     'source': FlowValue(types.SOURCE, Target.RULE, doc='the source prefix, RFC 8955 type 2'),
     'source-ipv4': FlowValue(types.SOURCE, Target.RULE, doc='the source prefix, as source'),
     'source-ipv6': FlowValue(types.SOURCE, Target.RULE, doc='the source prefix, as source'),
@@ -338,7 +341,11 @@ def rule_pairs(nlri: Any) -> list[tuple[str, list[str]]]:
     index = 0
     while index < len(words):
         keyword = words[index]
-        if words[index + 1] == '[':
+        if keyword == 'packet-content':
+            end = index + 6  # keyword followed by packet type, offset type, offset, content and mask
+            pairs.append((keyword, words[index + 1 : end]))
+            index = end
+        elif words[index + 1] == '[':
             end = words.index(']', index + 1)
             pairs.append((keyword, words[index + 1 : end + 1]))
             index = end + 1

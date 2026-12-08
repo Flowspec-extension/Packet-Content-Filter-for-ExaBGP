@@ -984,6 +984,8 @@ def rule_conflict(rules: dict[int, list[Any]], rule: Any, afi: AFI | None = None
     conflict = family_conflict(rules, rule, afi)
     if conflict:
         return conflict
+    if rule.ID == FlowPacketContent.ID and rules.get(rule.ID):
+        return 'a flow route may contain only one packet-content component'
     if rule.ID in (FlowDestination.ID, FlowSource.ID) and rules.get(rule.ID):
         (existing,) = rules[rule.ID]
         return (
@@ -1014,6 +1016,56 @@ FLOW_LENGTH_EXTENDED_MAX: int = 0x0FFF  # Maximum length for extended encoding (
 decode: dict[AFI, dict[int, str]] = {AFI.ipv4: {}, AFI.ipv6: {}}
 factory: dict[AFI, dict[int, type[IComponent]]] = {AFI.ipv4: {}, AFI.ipv6: {}}
 
+
+class FlowPacketContent(IComponent, FlowIPv4):
+    """Experimental IPv4 Packet Content Filter in the draft-05 FSv1 wire format."""
+
+    ID = 0x0E  # Local prototype value. The draft leaves the FSv1 type unassigned.
+    NAME = 'packet-content'
+    OPERATION = 'content'
+    OFFSET_TYPES: ClassVar[tuple[str, ...]] = ('ip-header', 'ip-payload', 'udp-payload', 'tcp-payload')
+
+    def __init__(self, offset_type: int, offset: int, content: bytes, mask: bytes) -> None:
+        if not 0 <= offset_type < len(self.OFFSET_TYPES):
+            raise ValueError('invalid packet-content offset type')
+        if not 0 <= offset <= 0xFFFF:
+            raise ValueError('packet-content offset must be 0..65535')
+        if not 1 <= len(content) <= 255 or len(content) != len(mask):
+            raise ValueError('packet-content and mask must have the same length of 1..255 octets')
+        if not any(mask):
+            raise ValueError('packet-content mask must contain a set bit')
+        self.offset_type = offset_type
+        self.offset = offset
+        self.content = content
+        self.mask = mask
+
+    def pack(self) -> bytes:
+        return pack('!BHB', 0x10 | self.offset_type, self.offset, len(self.content)) + self.content + self.mask
+
+    @classmethod
+    def make(cls, bgp: Buffer) -> tuple[IComponent, Buffer]:
+        if len(bgp) < 4:
+            raise ValueError('truncated packet-content header')
+        if bgp[0] >> 4 != 1:
+            raise ValueError('packet-content requires an IPv4 packet type')
+        length = bgp[3]
+        end = 4 + 2 * length
+        if len(bgp) < end:
+            raise ValueError('truncated packet-content value')
+        return (
+            cls(
+                bgp[0] & 0x0F, int.from_bytes(bgp[1:3], 'big'), bytes(bgp[4 : 4 + length]), bytes(bgp[4 + length : end])
+            ),
+            bgp[end:],
+        )
+
+    def short(self) -> str:
+        return f'ipv4 {self.OFFSET_TYPES[self.offset_type]} {self.offset} 0x{self.content.hex()} 0x{self.mask.hex()}'
+
+    def __str__(self) -> str:
+        return self.short()
+
+
 # Named rather than found with dir() and globals(): a compiled module (plan/wip-mypyc.md)
 # has neither, and the walk registered nothing, so every component was refused.
 COMPONENTS: tuple[type[IComponent], ...] = (
@@ -1031,6 +1083,7 @@ COMPONENTS: tuple[type[IComponent], ...] = (
     FlowICMPType,
     FlowIPProtocol,
     FlowNextHeader,
+    FlowPacketContent,
     FlowPacketLength,
     FlowSourcePort,
     FlowTCPFlag,
@@ -1051,7 +1104,9 @@ for kls in COMPONENTS:
         factory[_afi][_ID] = kls
         name = kls.NAME
 
-        assert kls.OPERATION in ('prefix', 'numeric', 'binary'), f'{kls.__name__} does not say how it is read'
+        assert kls.OPERATION in ('prefix', 'numeric', 'binary', 'content'), (
+            f'{kls.__name__} does not say how it is read'
+        )
         decode[_afi][_ID] = kls.OPERATION
 
 
@@ -1220,11 +1275,11 @@ class Flow(NLRI):
                 assert what in factory.get(self.afi, {}), 'every flow component has a decoder'
                 klass = factory[self.afi][what]
 
-                if decoded == 'prefix':
+                if decoded in ('prefix', 'content'):
                     adding, bgp = klass.make(bgp)
                     rules.setdefault(adding.ID, []).append(adding)
                 else:
-                    # our own table: every component which is not a prefix is an operation
+                    # our own table: the remaining components are operations
                     assert issubclass(klass, IOperation), f'flow component {what} is neither a prefix nor an operation'
                     bgp = self._parse_operations(what, klass, bgp, rules)
         except IndexError:
@@ -1409,10 +1464,11 @@ class Flow(NLRI):
             rules = self.rules[ID]
             # for each component get all the operation to do
             # the format use does not prevent two opposing rules meaning that no packet can ever match
-            for rule in rules:
-                rule.operations &= CommonOperator.EOL ^ 0xFF
-            if rules:
-                rules[-1].operations |= CommonOperator.EOL
+            if ID != FlowPacketContent.ID:
+                for rule in rules:
+                    rule.operations &= CommonOperator.EOL ^ 0xFF
+                if rules:
+                    rules[-1].operations |= CommonOperator.EOL
             # and add it to the last rule
             if ID not in (FlowDestination.ID, FlowSource.ID):
                 ordered_rules.append(bytes([ID]))

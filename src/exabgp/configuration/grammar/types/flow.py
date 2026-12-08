@@ -38,6 +38,7 @@ from exabgp.bgp.message.update.nlri.flow import (
     Flow4Source,
     Flow6Destination,
     Flow6Source,
+    FlowPacketContent,
     NumericOperator,
 )
 from exabgp.configuration.grammar import shape
@@ -121,6 +122,34 @@ class Operation(Type[list[Any]]):
 
     def shape(self) -> Shape:
         return self._shape
+
+
+def _content_octets(word: str) -> bytes:
+    if not word.lower().startswith('0x') or len(word) % 2:
+        raise ValueError('packet-content expects complete 0x-prefixed octets')
+    return bytes.fromhex(word[2:])
+
+
+def _packet_content(words: Words) -> list[FlowPacketContent]:
+    if words.word().lower() != 'ipv4':
+        raise ValueError('packet-content supports IPv4 only')
+    offset_type = FlowPacketContent.OFFSET_TYPES.index(words.word().lower())
+    offset = int(words.word(), 0)
+    content = _content_octets(words.word())
+    mask = _content_octets(words.word())
+    return [FlowPacketContent(offset_type, offset, content, mask)]
+
+
+PACKET_CONTENT = Operation(
+    'packet-content',
+    _packet_content,
+    'ipv4 <ip-header|ip-payload|udp-payload|tcp-payload> <offset> <content-hex> <mask-hex>',
+    ['ipv4 udp-payload 0 0x5858 0xffff'],
+    shape.string(
+        pattern=r'ipv4 (ip-header|ip-payload|udp-payload|tcp-payload) (\d+|0x[0-9a-fA-F]+)'
+        r' 0x([0-9a-fA-F]{2}){1,255} 0x([0-9a-fA-F]{2}){1,255}'
+    ),
+)
 
 
 # --------------------------------------------------------------------------- prefixes
